@@ -1,0 +1,7 @@
+{
+  "subscriptions": [],
+  "resourceGroups": [],
+  "resourceTypes": ["microsoft.keyvault/vaults", "microsoft.storage/storageaccounts"],
+  "metrics": [],
+  "metricsByType": {}
+}

@@ -1,6 +1,7 @@
 import logging, os, re, datetime as dt, requests, azure.functions as func
 
 import azmon
+import poll_config
 
 app = func.FunctionApp()
 
@@ -114,16 +115,20 @@ def post_lines(lines):
 
 
 # Poll the Azure Monitor metrics API every minute for the minute that is AZMON_DELAY_MINUTES (default 2) old and
-# forward it. Resources are selected by the tag AZMON_TAG (default "dynatrace-nearrealtime", see azmon.py).
+# forward it. What to poll: the configuration (poll_config.py: subscriptions, resource groups, resource types, metrics;
+# editable while running), or without one the resources carrying the tag AZMON_TAG (default "dynatrace-nearrealtime").
 @app.timer_trigger(schedule="0 * * * * *", arg_name="timer", run_on_startup=False, use_monitor=False)
 def poll(timer: func.TimerRequest) -> None:
-    tag = os.environ.get("AZMON_TAG") or DEFAULT_TAG
     start, end = azmon.target_window(delay_minutes=int(os.environ.get("AZMON_DELAY_MINUTES", "2")))
     subscriptions = [s.strip() for s in os.environ.get("AZMON_SUBSCRIPTIONS", "").split(",") if s.strip()] or None
-    split = os.environ.get("AZMON_DIMENSIONS", "all").strip().lower() not in ("none", "off", "false", "no", "0")
-    records = azmon.fetch_tagged(tag, subscriptions, start, end, split_dimensions=split,
-                                 top=int(os.environ.get("AZMON_TOP", azmon.DEFAULT_TOP)),
-                                 parallelism=int(os.environ.get("AZMON_PARALLELISM", "8")))
+    options = dict(split_dimensions=os.environ.get("AZMON_DIMENSIONS", "all").strip().lower() not in ("none", "off", "false", "no", "0"),
+                   top=int(os.environ.get("AZMON_TOP", azmon.DEFAULT_TOP)),
+                   parallelism=int(os.environ.get("AZMON_PARALLELISM", "8")))
+    config = poll_config.load(azmon.get_token)
+    if config:
+        records = azmon.fetch_configured(config, subscriptions, start, end, **options)
+    else:
+        records = azmon.fetch_tagged(os.environ.get("AZMON_TAG") or DEFAULT_TAG, subscriptions, start, end, **options)
     lines = []
     for r in records:
         line = to_line(r)

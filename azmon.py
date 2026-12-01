@@ -1,11 +1,13 @@
 """Pull platform metrics from Azure Monitor (Metrics Batch API) and shape them as flat records that
 function_app.to_line() turns into Dynatrace line protocol.
 
-What to poll is decided by an Azure tag (AZMON_TAG, e.g. "dynatrace-nearrealtime"): every resource that carries it, of any
-resource type, in any resource group, is polled. Resources are found with Azure Resource Graph in all subscriptions the
-identity can read, or only in AZMON_SUBSCRIPTIONS (comma-separated, any number). All per-minute metrics of the
-resource type are collected, split by ALL of their dimensions (from the metric definitions); AZMON_DIMENSIONS=none
-aggregates over dimensions instead. The tag value can restrict the metrics: "true" / "all" = everything,
+What to poll is decided either by a configuration (poll_config.py: subscriptions, resource groups, resource types and
+metrics, editable while running) or, when there is none, by an Azure tag (AZMON_TAG, e.g. "dynatrace-nearrealtime"):
+every resource that carries it, of any resource type, in any resource group, is polled. Resources are found with Azure
+Resource Graph in all subscriptions the identity can read, or only in the configured subscriptions / AZMON_SUBSCRIPTIONS
+(comma-separated, any number). All per-minute metrics of the resource type are collected (unless the configuration lists
+some), split by ALL of their dimensions (from the metric definitions); AZMON_DIMENSIONS=none aggregates over dimensions
+instead. In tag mode the tag value can restrict the metrics: "true" / "all" = everything,
 "ServiceApiHit;ServiceApiLatency" = only those, "false" / "no" / "off" / "0" = not polled.
 
 Other settings: AZMON_DELAY_MINUTES (default 2), AZMON_TOP (max series per metric and resource when splitting, default
@@ -19,6 +21,8 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 
 import requests
+
+import poll_config
 
 ARM_URL = os.environ.get("AZMON_ARM_URL", "https://management.azure.com").rstrip("/")
 METRICS_URL = os.environ.get("AZMON_METRICS_URL", "https://{region}.metrics.monitor.azure.com")
@@ -80,14 +84,40 @@ def discover_tagged(tag, subscriptions=None):
     Returns rows {id, type, location, subscriptionId, v} where v is the tag value."""
     if not re.fullmatch(r"[\w .:/@+=-]+", tag or ""):
         raise ValueError(f"unsupported characters in tag name {tag!r}")
-    key = (tag, tuple(sorted(subscriptions or [])))
-    hit = _tagged_cache.get(key)
-    if hit and time.time() - hit[0] < RESOURCE_CACHE_SECONDS:
-        return hit[1]
     off = ", ".join(f"'{v}'" for v in TAG_OFF_VALUES)
     query = (f"resources | extend v = tostring(tags['{tag}']) "
              f"| where isnotempty(v) and tolower(v) !in ({off}) "
              "| project id, type, location, subscriptionId, v")
+    return _graph_rows(query, subscriptions)
+
+
+def _quote(value):
+    """A value inside a single-quoted Resource Graph (KQL) string."""
+    if any(c in value for c in "\\\r\n"):
+        raise ValueError(f"unsupported characters in {value!r}")
+    return "'" + value.replace("'", "''") + "'"
+
+
+def discover_configured(config, subscriptions=None):
+    """Resources selected by the configuration (poll_config): resource types, resource groups and subscriptions, via
+    Azure Resource Graph (cached for a few minutes; a changed configuration is a new cache key), then filtered by the
+    resource ID patterns.
+    `subscriptions` is the fallback when the configuration names none. Rows are {id, type, location, subscriptionId}."""
+    query = "resources"
+    if config["resourceTypes"]:
+        query += f" | where type in~ ({', '.join(_quote(t) for t in config['resourceTypes'])})"
+    if config["resourceGroups"]:
+        query += f" | where resourceGroup in~ ({', '.join(_quote(g) for g in config['resourceGroups'])})"
+    query += " | project id, type, location, subscriptionId"
+    rows = _graph_rows(query, config["subscriptions"] or subscriptions)
+    return [r for r in rows if poll_config.matches(config, r["id"])]
+
+
+def _graph_rows(query, subscriptions):
+    key = (query, tuple(sorted(subscriptions or [])))
+    hit = _tagged_cache.get(key)
+    if hit and time.time() - hit[0] < RESOURCE_CACHE_SECONDS:
+        return hit[1]
     rows, skip = [], None
     while True:
         options = {"resultFormat": "objectArray", "$top": 1000}
@@ -140,14 +170,16 @@ def metric_kinds(resource_id, resource_type):
     return {d["name"].lower(): d["kind"] for d in metric_definitions(resource_id, resource_type)}
 
 
-def metric_plan(resource_id, resource_type, selection, split_dimensions=True):
+def metric_plan(resource_id, resource_type, selection, split_dimensions=True, only_known=False):
     """{dimension names (tuple): [metric names]}: which metrics to request, each with the dimensions to split by.
-    selection None = every per-minute metric of the type; otherwise just the listed names."""
+    selection None = every per-minute metric of the type; otherwise just the listed names (only_known: skip the ones
+    the resource type doesn't have, so one metric list can serve several types)."""
     defs = {d["name"].lower(): d for d in metric_definitions(resource_id, resource_type)}
     if selection is None:
         names = [(d["name"], d) for d in defs.values() if d["per_minute"]]
     else:
-        names = [(n, defs.get(n.lower())) for n in selection]
+        names = [(defs[n.lower()]["name"] if n.lower() in defs else n, defs.get(n.lower())) for n in selection
+                 if not only_known or n.lower() in defs]
     plan = defaultdict(list)
     for name, d in names:
         dims = tuple(d["dimensions"]) if (d and split_dimensions) else ()
@@ -172,13 +204,27 @@ def fetch_tagged(tag, subscriptions, start, end, split_dimensions=True, top=DEFA
     groups = defaultdict(list)
     for row in discover_tagged(tag, subscriptions):
         groups[(row["subscriptionId"], row["type"].lower(), metrics_from_tag_value(row.get("v")))].append(row)
+    return _poll_groups(groups, start, end, split_dimensions, top, parallelism, only_known=False)
 
+
+def fetch_configured(config, subscriptions, start, end, split_dimensions=True, top=DEFAULT_TOP, parallelism=8):
+    """Poll the resources selected by the configuration (see poll_config). `subscriptions`: fallback when the
+    configuration names none. Same grouping, parallelism and error handling as fetch_tagged."""
+    groups = defaultdict(list)
+    for row in discover_configured(config, subscriptions):
+        rtype = row["type"].lower()
+        names = config["metricsByType"].get(rtype) or config["metrics"]
+        groups[(row["subscriptionId"], rtype, tuple(names) if names else None)].append(row)
+    return _poll_groups(groups, start, end, split_dimensions, top, parallelism, only_known=True)
+
+
+def _poll_groups(groups, start, end, split_dimensions, top, parallelism, only_known):
     def poll_group(item):
         (sub, rtype, selection), rows = item
         kinds = metric_kinds(rows[0]["id"], rtype)
         resources = [(r["id"], r.get("location") or "global") for r in rows]
         records = []
-        for dims, metrics in metric_plan(rows[0]["id"], rtype, selection, split_dimensions).items():
+        for dims, metrics in metric_plan(rows[0]["id"], rtype, selection, split_dimensions, only_known).items():
             records += query_batch(sub, rtype, resources, metrics, list(dims) or None, top, start, end, kinds)
         return records
 

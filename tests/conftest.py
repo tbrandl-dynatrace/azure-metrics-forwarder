@@ -78,6 +78,8 @@ class MockAzure:
         self.definitions = {}       # lower-case resource type -> metricDefinitions "value" list
         self.definition_calls = []
         self.batch_response = lambda call: {"values": []}
+        self.blob = None            # content of the configuration blob served at /config/config.json (None: 404)
+        self.blob_calls = []        # headers of every request for it
 
         outer = self
 
@@ -91,6 +93,15 @@ class MockAzure:
                 self.wfile.write(data)
 
             def do_GET(self):
+                if self.path.startswith("/config/"):                 # the configuration blob (AZMON_CONFIG_URL)
+                    outer.blob_calls.append(dict(self.headers))
+                    if outer.blob is None:
+                        return self._send({"error": "BlobNotFound"}, 404)
+                    data = outer.blob.encode()
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(data)))
+                    self.end_headers()
+                    return self.wfile.write(data)
                 if "/metricDefinitions" in self.path:                # <resource id>/providers/Microsoft.Insights/metricDefinitions
                     outer.definition_calls.append(self.path)
                     rtype = self.path.lower().split("/providers/", 1)[1].split("/providers/microsoft.insights")[0]
@@ -147,6 +158,8 @@ def load_poller(monkeypatch, azure):
         monkeypatch.setenv("AZMON_METRICS_URL", azure.url + "/{region}")
         if delay is not None:
             monkeypatch.setenv("AZMON_DELAY_MINUTES", str(delay))
+        for name in ("AZMON_CONFIG_URL", "AZMON_CONFIG_FILE", "AZMON_CONFIG", "AZMON_CONFIG_REFRESH_SECONDS"):
+            monkeypatch.delenv(name, raising=False)
         if tag is None:
             monkeypatch.delenv("AZMON_TAG", raising=False)
         else:
@@ -155,7 +168,7 @@ def load_poller(monkeypatch, azure):
             monkeypatch.delenv("AZMON_SUBSCRIPTIONS", raising=False)
         else:
             monkeypatch.setenv("AZMON_SUBSCRIPTIONS", ",".join(subscriptions))
-        for m in ("function_app", "azmon"):
+        for m in ("function_app", "azmon", "poll_config"):
             sys.modules.pop(m, None)
         azmon = importlib.import_module("azmon")
         monkeypatch.setattr(azmon, "get_token", lambda scope: "fake-token-for-" + scope.split("/")[2])
