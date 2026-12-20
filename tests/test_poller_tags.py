@@ -191,6 +191,14 @@ def test_a_gauge_with_only_some_aggregations_is_completed_from_what_is_there():
     assert (avg_count["min"], avg_count["max"], avg_count["sum"], avg_count["count"]) == ("3.0", "3.0", "6.0", "2")
 
 
+def test_gauge_lines_are_always_consistent_min_avg_max():
+    import function_app
+    base = {**ONLY_TOTAL, "kind": "gauge", "total": None}
+    for point in ({"average": 3.0, "minimum": 5.0}, {"average": 9.0, "maximum": 4.0}, {"minimum": 5.0, "maximum": 2.0, "average": 3.0}):
+        p = parse(function_app.to_line({**base, **point}))
+        assert float(p["min"]) <= float(p["sum"]) / int(p["count"]) <= float(p["max"]), p
+
+
 def test_minutes_without_samples_or_values_are_skipped():
     import function_app
     assert function_app.to_line({**ONLY_TOTAL, "kind": "count", "count": 0, "total": 0.0}) is None
@@ -216,10 +224,21 @@ def test_load_balancer_style_metrics_reach_dynatrace(dynatrace, tagged, load_pol
     assert COUNTER.match(by_metric["ByteCount"])["delta"] == "3880000.0"
 
 
-def test_dropped_data_points_are_logged(dynatrace, tagged, load_poller, caplog):
+def poll_with_points(dynatrace, tagged, load_poller, agg, point):
     tagged.graph_rows = [row(f"{KV}/vault-a")]
-    tagged.definitions = {KV_TYPE: [definition("ServiceApiLatency", agg="Average")]}
+    tagged.definitions = {KV_TYPE: [definition("Metric1", agg=agg)]}
     tagged.batch_response = lambda call: {"values": [batch_value(call["resourceids"][0], "westeurope",
-                                                                 {"ServiceApiLatency": [({}, {"count": 0.0})]})]}
+                                                                 {"Metric1": [({}, point)]})]}
     load_poller(dynatrace.url)(None)
-    assert "not forwarded" in caplog.text and "ServiceApiLatency x1" in caplog.text
+
+
+@pytest.mark.parametrize("point", [{}, {"count": 0.0}, {"count": 0.0, "total": 0.0}])
+def test_minutes_without_data_are_not_logged(dynatrace, tagged, load_poller, caplog, point):
+    poll_with_points(dynatrace, tagged, load_poller, "Average", point)
+    assert dynatrace.lines == [] and "not forwarded" not in caplog.text
+
+
+def test_data_that_cannot_be_used_is_logged(dynatrace, tagged, load_poller, caplog):
+    poll_with_points(dynatrace, tagged, load_poller, "Total", {"average": 2.0, "count": 3.0})     # a counter without a total
+    assert dynatrace.lines == []
+    assert "not forwarded" in caplog.text and "Metric1 x1" in caplog.text

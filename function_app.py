@@ -73,6 +73,7 @@ def to_line(raw: dict):
             return None                                         # no value at all in this data point
         count = count if count and count > 0 else 1.0
         mn, mx = (avg if mn is None else mn), (avg if mx is None else mx)
+        mn, mx = min(mn, mx, avg), max(mn, mx, avg)             # always min <= average <= max, or Dynatrace rejects the line
         total = avg * count if total is None else total
     p = parse_resource_id(r["resourceid"])
     if not p:
@@ -107,6 +108,14 @@ def to_line(raw: dict):
         # Keep the mean: one sample whose value is the average.
         total, count = avg, 1
     return (f'{key} gauge,min={mn},max={mx},sum={total},count={int(count)} {int(ts.timestamp() * 1000)}')
+
+
+def has_data(r: dict) -> bool:
+    """Does the record carry any value for its minute? (Azure sends empty data points for minutes without activity.)"""
+    count = r.get("count")
+    if count not in (None, "") and float(count) <= 0:
+        return False
+    return any(r.get(k) not in (None, "") for k in ("count", "total", "average", "minimum", "maximum"))
 
 
 NEWLINE = chr(10)
@@ -149,9 +158,9 @@ def poll(timer: func.TimerRequest) -> None:
         line = to_line(r)
         if line:
             lines.append(line)
-        else:
+        elif has_data(r):                                       # no data for a minute is normal, but data we can't use isn't
             dropped[r.get("metricName")] = dropped.get(r.get("metricName"), 0) + 1
-    if dropped:                                                 # never drop silently
-        logging.warning("not forwarded (no usable value): %s", ", ".join(f"{m} x{n}" for m, n in sorted(dropped.items(), key=str)))
+    if dropped:
+        logging.warning("data points not forwarded (unusable values): %s", ", ".join(f"{m} x{n}" for m, n in sorted(dropped.items(), key=str)))
     logging.info("polled %s: forwarding %d data points", start.strftime("%H:%M"), len(lines))
     post_lines(lines)
