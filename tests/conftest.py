@@ -170,6 +170,7 @@ def load_poller(monkeypatch, azure):
             monkeypatch.setenv("AZMON_SUBSCRIPTIONS", ",".join(subscriptions))
         for m in ("function_app", "azmon", "poll_config"):
             sys.modules.pop(m, None)
+        monkeypatch.setattr(importlib.import_module("poll_config"), "DEFAULT_FILE", os.path.join(ROOT, "no-such-config.json"))   # ignore a local config.json
         azmon = importlib.import_module("azmon")
         monkeypatch.setattr(azmon, "get_token", lambda scope: "fake-token-for-" + scope.split("/")[2])
         module = importlib.import_module("function_app")

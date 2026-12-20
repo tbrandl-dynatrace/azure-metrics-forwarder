@@ -49,14 +49,33 @@ def esc(v) -> str:
 
 def to_line(raw: dict):
     r = {k.lower(): v for k, v in raw.items()}
-    required = ("resourceid", "metricname", "count", "minimum", "maximum", "total", "time")
-    if any(r.get(k) in (None, "") for k in required):
+    if any(r.get(k) in (None, "") for k in ("resourceid", "metricname", "time")):
         return None                                             # not a metric record
+
+    def num(name):
+        v = r.get(name)
+        return None if v in (None, "") else float(v)
+
+    # Azure only returns the aggregations that make sense for a metric: a Total-aggregated metric (ByteCount,
+    # PacketCount, ...) often comes with just "total", so every value is optional and the missing ones are derived.
+    count, total, avg, mn, mx = num("count"), num("total"), num("average"), num("minimum"), num("maximum")
+    kind = r.get("kind")
+    if count is not None and count <= 0:
+        return None                                             # no samples in that minute
+    if kind == "count" and total is None or kind == "samples" and count is None:
+        return None
+    if kind not in ("count", "samples"):
+        if avg is None:
+            avg = total / count if total is not None and count else (mn if mn is not None else mx)
+        if avg is None and total is not None:
+            avg = total                                         # only a total: a single sample
+        if avg is None:
+            return None                                         # no value at all in this data point
+        count = count if count and count > 0 else 1.0
+        mn, mx = (avg if mn is None else mn), (avg if mx is None else mx)
+        total = avg * count if total is None else total
     p = parse_resource_id(r["resourceid"])
     if not p:
-        return None
-    count = float(r["count"])
-    if count <= 0:
         return None
 
     dims = {                                                    # Dynatrace Azure semantic attributes
@@ -81,17 +100,13 @@ def to_line(raw: dict):
     if r.get("kind") in ("count", "samples"):
         # Azure aggregates this metric as a Total (or counts its samples) per minute, i.e. a counter: send the minute's
         # increase as a counter delta
-        delta = float(r["total"]) if r["kind"] == "count" else count
+        delta = total if kind == "count" else count
         return f'{key} count,delta={delta} {int(ts.timestamp() * 1000)}'
-    total = float(r["total"])
     if count != int(count):
         # Dynatrace needs an integer sample count; some metrics (e.g. SaturationShoebox) report fractional ones.
         # Keep the mean: one sample whose value is the average.
-        avg = r.get("average")
-        total = float(avg) if avg not in (None, "") else total / count
-        count = 1
-    return (f'{key} gauge,min={float(r["minimum"])},max={float(r["maximum"])},'
-            f'sum={total},count={int(count)} {int(ts.timestamp() * 1000)}')
+        total, count = avg, 1
+    return (f'{key} gauge,min={mn},max={mx},sum={total},count={int(count)} {int(ts.timestamp() * 1000)}')
 
 
 NEWLINE = chr(10)
@@ -129,10 +144,14 @@ def poll(timer: func.TimerRequest) -> None:
         records = azmon.fetch_configured(config, subscriptions, start, end, **options)
     else:
         records = azmon.fetch_tagged(os.environ.get("AZMON_TAG") or DEFAULT_TAG, subscriptions, start, end, **options)
-    lines = []
+    lines, dropped = [], {}
     for r in records:
         line = to_line(r)
         if line:
             lines.append(line)
+        else:
+            dropped[r.get("metricName")] = dropped.get(r.get("metricName"), 0) + 1
+    if dropped:                                                 # never drop silently
+        logging.warning("not forwarded (no usable value): %s", ", ".join(f"{m} x{n}" for m, n in sorted(dropped.items(), key=str)))
     logging.info("polled %s: forwarding %d data points", start.strftime("%H:%M"), len(lines))
     post_lines(lines)

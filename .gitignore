@@ -10,3 +10,6 @@ __pycache__/
 .venv-e2e/
 latency-results*.csv
 *.deb
+
+# local test configuration (see config.example.json)
+config.json

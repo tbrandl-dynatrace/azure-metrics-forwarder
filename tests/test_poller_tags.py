@@ -165,3 +165,61 @@ def test_default_metric_key_suffix_is_nearrealtime(dynatrace, tagged, load_polle
     monkeypatch.delenv("METRIC_KEY_SUFFIX", raising=False)
     load_poller(dynatrace.url)(None)
     assert parse(dynatrace.lines[0])["key"].endswith(".ServiceApiLatency.nearrealtime")
+
+
+# --- data points that carry only some of the aggregations (e.g. load balancer ByteCount: just "total") ---------------------
+
+LB = "/subscriptions/a0a0a0a0-bbbb-cccc-dddd-e1e1e1e1e1e1/resourceGroups/rg-1/providers/Microsoft.Network/loadBalancers/lb-1"
+ONLY_TOTAL = {"resourceId": LB, "metricName": "ByteCount", "time": "2026-11-17T09:15:00Z", "total": 3880000.0}
+
+
+def test_counters_with_only_a_total_are_forwarded():
+    import function_app
+    line = function_app.to_line({**ONLY_TOTAL, "kind": "count"})
+    assert COUNTER.match(line)["delta"] == "3880000.0"
+    assert ".ByteCount." in line
+
+
+def test_a_gauge_with_only_some_aggregations_is_completed_from_what_is_there():
+    import function_app
+    base = {**ONLY_TOTAL, "metricName": "SomeGauge", "kind": "gauge"}
+    only_avg = parse(function_app.to_line({**base, "total": None, "average": 7.0}))
+    assert (only_avg["min"], only_avg["max"], only_avg["sum"], only_avg["count"]) == ("7.0", "7.0", "7.0", "1")
+    only_total = parse(function_app.to_line(base))                              # unknown kind of data: a single sample
+    assert (only_total["min"], only_total["max"], only_total["sum"], only_total["count"]) == ("3880000.0",) * 3 + ("1",)
+    avg_count = parse(function_app.to_line({**base, "total": 6.0, "count": 2, "average": None}))
+    assert (avg_count["min"], avg_count["max"], avg_count["sum"], avg_count["count"]) == ("3.0", "3.0", "6.0", "2")
+
+
+def test_minutes_without_samples_or_values_are_skipped():
+    import function_app
+    assert function_app.to_line({**ONLY_TOTAL, "kind": "count", "count": 0, "total": 0.0}) is None
+    assert function_app.to_line({**ONLY_TOTAL, "kind": "count", "total": None}) is None
+    assert function_app.to_line({**ONLY_TOTAL, "kind": "gauge", "total": None}) is None
+    assert function_app.to_line({**ONLY_TOTAL, "kind": "samples"}) is None
+
+
+def test_load_balancer_style_metrics_reach_dynatrace(dynatrace, tagged, load_poller):
+    lb_type = "microsoft.network/loadbalancers"
+    tagged.graph_rows = [row(LB, lb_type)]
+    tagged.definitions = {lb_type: [definition("ByteCount", agg="Total"), definition("VipAvailability", agg="Average")]}
+
+    def response(call):
+        v = batch_value(call["resourceids"][0], "westeurope", {"ByteCount": [({}, {"total": 3880000.0})],
+                                                              "VipAvailability": [({}, POINT)]})
+        v["namespace"] = lb_type
+        return {"values": [v]}
+    tagged.batch_response = response
+    load_poller(dynatrace.url)(None)
+    by_metric = {parse(l)["key"].split(".")[-2]: l for l in dynatrace.lines}
+    assert set(by_metric) == {"ByteCount", "VipAvailability"}
+    assert COUNTER.match(by_metric["ByteCount"])["delta"] == "3880000.0"
+
+
+def test_dropped_data_points_are_logged(dynatrace, tagged, load_poller, caplog):
+    tagged.graph_rows = [row(f"{KV}/vault-a")]
+    tagged.definitions = {KV_TYPE: [definition("ServiceApiLatency", agg="Average")]}
+    tagged.batch_response = lambda call: {"values": [batch_value(call["resourceids"][0], "westeurope",
+                                                                 {"ServiceApiLatency": [({}, {"count": 0.0})]})]}
+    load_poller(dynatrace.url)(None)
+    assert "not forwarded" in caplog.text and "ServiceApiLatency x1" in caplog.text
