@@ -24,7 +24,11 @@ config.json (blob) ─► timer (every minute) ─► Resource Graph ─► Metr
   "resourceIds": ["/resourcegroups/rg-prod-.*/providers/microsoft.sql/servers/sql-eu-.*"],
   "excludeResourceIds": ["-test$"],
   "metrics": ["ServiceApiHit", "Availability"],
-  "metricsByType": { "microsoft.keyvault/vaults": ["ServiceApiHit"] }
+  "metricsByType": { "microsoft.keyvault/vaults": ["ServiceApiHit"] },
+  "costAllocation": {
+    "<subscription id>": { "product": "webshop", "costcenter": "CC-1234" },
+    "*": { "costcenter": "CC-0000" }
+  }
 }
 ```
 
@@ -39,6 +43,29 @@ Every key is optional; a missing key, an empty list or `"*"` means **all** (for 
 | `excludeResourceIds` | Regular expressions; resources matching any are left out. |
 | `metrics` | Metric names to collect (as in the Azure portal, case-insensitive). Default: every per-minute metric. Names a resource type doesn't have are skipped, so one list can serve several types. |
 | `metricsByType` | Metric list per resource type, overrides `metrics` for that type. |
+| `costAllocation` | Per subscription ID, `product` and/or `costcenter` values that are added to every metric line of that subscription as the dimensions `dt.cost.product` / `dt.cost.costcenter` (for Dynatrace cost allocation). `"*"` sets defaults for subscriptions not listed; a subscription's own values override the defaults per key. Only available with a configuration, not in tag mode. |
+
+**Cost allocation examples** (only the `costAllocation` part of the file; every key is optional, but an entry needs at least one):
+
+```json
+// product and cost center per subscription
+"costAllocation": {
+  "<subscription id 1>": { "product": "webshop", "costcenter": "CC-1234" },
+  "<subscription id 2>": { "product": "billing", "costcenter": "CC-5678" }
+}
+
+// only dt.cost.product (no cost center dimension at all)
+"costAllocation": {
+  "<subscription id 1>": { "product": "webshop" },
+  "<subscription id 2>": { "product": "billing" }
+}
+
+// defaults for every subscription not listed, overridden per key where a subscription sets its own
+"costAllocation": {
+  "*": { "product": "shared", "costcenter": "CC-0000" },
+  "<subscription id 1>": { "costcenter": "CC-1234" }          // product "shared", cost center CC-1234
+}
+```
 
 A starter file is in [config.example.json](config.example.json). Be careful with an empty `resourceTypes`: it means *every* resource type, which can be a lot of data points (a VM has dozens of metrics, every minute).
 

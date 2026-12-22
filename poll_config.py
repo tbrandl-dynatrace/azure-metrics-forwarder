@@ -8,11 +8,18 @@
   "resourceIds":    ["/resourcegroups/rg-prod-.*/providers/microsoft.sql/servers/sql-eu-.*"],   // optional regexes
   "excludeResourceIds": ["-test$", "/databases/master$"],   // optional regexes: resources matching any are left out
   "metrics":        ["ServiceApiHit", "Availability"],      // optional, default: all per-minute metrics of each type
-  "metricsByType":  {"microsoft.keyvault/vaults": ["ServiceApiHit"]}   // optional, overrides "metrics" for a type
+  "metricsByType":  {"microsoft.keyvault/vaults": ["ServiceApiHit"]},  // optional, overrides "metrics" for a type
+  "costAllocation": {                                       // optional: Dynatrace cost allocation per subscription
+    "<subscription id>": {"product": "webshop", "costcenter": "CC-1234"},
+    "*":                 {"costcenter": "CC-0000"}          // default for the subscriptions not listed
+  }
 }
 
 An empty list, "*" or a missing key means "all" (for resourceTypes, resourceGroups, subscriptions and metrics). Names
 are case-insensitive. Metrics that a resource type does not have are skipped.
+
+costAllocation adds the dimensions dt.cost.product and dt.cost.costcenter to every metric line of a subscription, which
+Dynatrace uses for cost allocation. A subscription's own values override the "*" defaults per key.
 
 resourceIds / excludeResourceIds are regular expressions (Python syntax, case-insensitive, matched anywhere in the full
 resource ID, e.g. /subscriptions/<id>/resourcegroups/<rg>/providers/<namespace>/<type>/<name>; anchor with ^ and $).
@@ -33,7 +40,9 @@ import json, logging, os, re, time
 
 import requests
 
-KEYS = {"subscriptions", "resourceGroups", "resourceTypes", "resourceIds", "excludeResourceIds", "metrics", "metricsByType"}
+KEYS = {"subscriptions", "resourceGroups", "resourceTypes", "resourceIds", "excludeResourceIds", "metrics", "metricsByType",
+        "costAllocation"}
+COST_KEYS = {"product": "dt.cost.product", "costcenter": "dt.cost.costcenter"}
 STORAGE_SCOPE = "https://storage.azure.com/.default"
 STORAGE_API_VERSION = "2021-08-06"
 DEFAULT_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "config.json")
@@ -69,6 +78,31 @@ def _patterns(value, key):
     return [v for v in value if v]
 
 
+def _cost_allocation(value):
+    """{subscription id (lower-case, or "*"): {"dt.cost.product": ..., "dt.cost.costcenter": ...}}"""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError('"costAllocation" must map a subscription id (or "*") to {"product": ..., "costcenter": ...}')
+    result = {}
+    for sub, entry in value.items():
+        if not isinstance(entry, dict) or not entry:
+            raise ValueError(f'"costAllocation.{sub}" must be an object with "product" and/or "costcenter"')
+        unknown = set(entry) - set(COST_KEYS)
+        if unknown:
+            raise ValueError(f'"costAllocation.{sub}": unknown key(s) {sorted(unknown)}; allowed: {sorted(COST_KEYS)}')
+        if not all(isinstance(v, str) and v.strip() for v in entry.values()):
+            raise ValueError(f'"costAllocation.{sub}": values must be non-empty strings')
+        result[sub.strip().lower()] = {COST_KEYS[k]: v.strip() for k, v in entry.items()}
+    return result
+
+
+def cost_dimensions(config, subscription):
+    """The dt.cost.* dimensions for a subscription: its own values over the "*" defaults."""
+    table = (config or {}).get("costAllocation") or {}
+    return {**table.get("*", {}), **table.get((subscription or "").lower(), {})}
+
+
 def matches(config, resource_id):
     """Does the resource ID pass the resourceIds / excludeResourceIds patterns of the configuration?"""
     include, exclude = config.get("resourceIds") or [], config.get("excludeResourceIds") or []
@@ -79,7 +113,7 @@ def matches(config, resource_id):
 
 def parse(raw):
     """Validate a configuration (JSON text or dict) and normalise it: {subscriptions, resourceGroups, resourceTypes,
-    resourceIds, excludeResourceIds, metrics, metricsByType}, resource types / groups lower-case, empty list = all."""
+    resourceIds, excludeResourceIds, metrics, metricsByType, costAllocation}, resource types / groups lower-case, empty list = all."""
     obj = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
     if not isinstance(obj, dict):
         raise ValueError("the configuration must be a JSON object")
@@ -95,6 +129,7 @@ def parse(raw):
         "resourceTypes": [t.lower() for t in _names(obj.get("resourceTypes"), "resourceTypes")],
         "resourceIds": _patterns(obj.get("resourceIds"), "resourceIds"),
         "excludeResourceIds": _patterns(obj.get("excludeResourceIds"), "excludeResourceIds"),
+        "costAllocation": _cost_allocation(obj.get("costAllocation")),
         "metrics": _names(obj.get("metrics"), "metrics"),
         "metricsByType": {t.lower(): _names(m, f"metricsByType.{t}") for t, m in by_type.items()},
     }

@@ -90,6 +90,7 @@ def to_line(raw: dict):
     location = r.get("location")                                # the resource's region, from Azure Resource Graph
     if location:
         dims["azure.location"] = re.sub(r"[^a-z0-9]", "", str(location).lower())
+    dims.update(r.get("extradimensions") or {})                 # e.g. dt.cost.product / dt.cost.costcenter per subscription
     dimension = r.get("dimension")                              # DCR export only; diag settings have no dimensions
     for k, v in (dimension if isinstance(dimension, dict) else {}).items():
         if v not in (None, ""):
@@ -155,6 +156,9 @@ def poll(timer: func.TimerRequest) -> None:
         records = azmon.fetch_tagged(os.environ.get("AZMON_TAG") or DEFAULT_TAG, subscriptions, start, end, **options)
     lines, dropped = [], {}
     for r in records:
+        if config:
+            p = parse_resource_id(r["resourceId"])
+            r["extraDimensions"] = poll_config.cost_dimensions(config, p and p["subscription"])
         line = to_line(r)
         if line:
             lines.append(line)

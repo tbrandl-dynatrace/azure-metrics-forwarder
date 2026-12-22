@@ -182,3 +182,48 @@ def test_without_a_usable_configuration_at_start_nothing_is_polled(dynatrace, es
     with pytest.raises(Exception):
         poll(None)                                     # does not silently fall back to polling everything / by tag
     assert estate.graph_calls == [] and dynatrace.requests == []
+
+
+# --- cost allocation per subscription ---------------------------------------------------------------------------------
+
+OTHER_KV = f"/subscriptions/{OTHER_SUB}/resourceGroups/rg-9/providers/Microsoft.KeyVault/vaults"
+
+
+def two_subscriptions(estate):
+    estate.graph_rows = [row(f"{KV}/vault-a"), row(f"{OTHER_KV}/vault-z", sub=OTHER_SUB)]
+    estate.definitions = {KV_TYPE: [definition("Availability", agg="Average")]}
+
+
+def cost_dims(dynatrace):
+    return {parse(l)["dims"]["azure.resource.name"]:
+            {k: v for k, v in parse(l)["dims"].items() if k.startswith("dt.cost.")} for l in dynatrace.lines}
+
+
+def test_cost_allocation_per_subscription(dynatrace, estate, load_poller, monkeypatch):
+    two_subscriptions(estate)
+    poll_with(load_poller, dynatrace, {"resourceTypes": [KV_TYPE], "costAllocation": {
+        SUB.upper(): {"product": "webshop", "costcenter": "CC-1"},
+        OTHER_SUB: {"costcenter": "CC-2"}}}, monkeypatch)
+    assert cost_dims(dynatrace) == {"vault-a": {"dt.cost.product": "webshop", "dt.cost.costcenter": "CC-1"},
+                                    "vault-z": {"dt.cost.costcenter": "CC-2"}}
+
+
+def test_cost_allocation_default_and_override(dynatrace, estate, load_poller, monkeypatch):
+    two_subscriptions(estate)
+    poll_with(load_poller, dynatrace, {"resourceTypes": [KV_TYPE], "costAllocation": {
+        "*": {"product": "shared", "costcenter": "CC-0"}, SUB: {"costcenter": "CC-1"}}}, monkeypatch)
+    assert cost_dims(dynatrace) == {"vault-a": {"dt.cost.product": "shared", "dt.cost.costcenter": "CC-1"},
+                                    "vault-z": {"dt.cost.product": "shared", "dt.cost.costcenter": "CC-0"}}
+
+
+def test_no_cost_allocation_means_no_cost_dimensions(dynatrace, estate, load_poller, monkeypatch):
+    two_subscriptions(estate)
+    poll_with(load_poller, dynatrace, {"resourceTypes": [KV_TYPE]}, monkeypatch)
+    assert cost_dims(dynatrace) == {"vault-a": {}, "vault-z": {}}
+
+
+@pytest.mark.parametrize("bad", [{SUB: {"team": "x"}}, {SUB: {}}, {SUB: {"product": ""}}, {SUB: "webshop"}, ["x"]])
+def test_invalid_cost_allocation_is_rejected(dynatrace, estate, load_poller, monkeypatch, bad):
+    with pytest.raises(ValueError):
+        poll_with(load_poller, dynatrace, {"costAllocation": bad}, monkeypatch)
+    assert estate.graph_calls == []
