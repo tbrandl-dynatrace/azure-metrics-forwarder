@@ -55,9 +55,15 @@ def get_token(scope: str) -> str:
     return _credential.get_token(scope).token
 
 
+EARLY_TOLERANCE = dt.timedelta(seconds=10)   # a timer can fire a fraction of a second before its scheduled minute
+
+
 def target_window(now: dt.datetime = None, delay_minutes: int = 2):
-    """The one-minute slot that is `delay_minutes` old: [start, start + 1 min)."""
-    now = (now or dt.datetime.now(dt.timezone.utc)).replace(second=0, microsecond=0)
+    """The one-minute slot that is `delay_minutes` old: [start, start + 1 min).
+    The run belongs to the minute it was scheduled for: a timer that fires early (09:33:59.9 for 09:34:00) must not
+    count as the previous minute, or two runs would poll the same slot and the next one would be skipped. Runs up to
+    50 seconds late still belong to their minute."""
+    now = ((now or dt.datetime.now(dt.timezone.utc)) + EARLY_TOLERANCE).replace(second=0, microsecond=0)
     start = now - dt.timedelta(minutes=delay_minutes)
     return start, start + dt.timedelta(minutes=1)
 

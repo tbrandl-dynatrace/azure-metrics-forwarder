@@ -258,3 +258,18 @@ def test_the_run_fails_when_every_subscription_fails(dynatrace, vaults, load_pol
     vaults.batch_response = lambda call: (403, {"error": {"code": "AuthorizationFailed"}})
     with pytest.raises(requests.HTTPError):
         load_poller(dynatrace.url)(None)
+
+
+def test_a_run_belongs_to_the_minute_it_was_scheduled_for():
+    """The timer sometimes fires a fraction of a second early; that must not poll the previous run's minute again."""
+    import azmon
+    utc = dt.timezone.utc
+    at = lambda h, m, s=0, us=0: dt.datetime(2026, 11, 17, h, m, s, us, tzinfo=utc)
+    slot = lambda now: azmon.target_window(now, delay_minutes=2)[0]
+    assert slot(at(9, 33, 59, 900000)) == slot(at(9, 34, 0)) == at(9, 32, 0)            # early / on time: the 09:34 run
+    assert slot(at(9, 34, 0, 100000)) == slot(at(9, 34, 45)) == at(9, 32, 0)            # late, still the 09:34 run
+    runs = [at(9, 33, 59, 900000), at(9, 35, 0), at(9, 35, 59, 950000), at(9, 37, 0, 200000)]
+    slots = [slot(t) for t in runs]
+    assert slots == [at(9, 32), at(9, 33), at(9, 34), at(9, 35)]                          # every minute once, none twice
+    start, end = azmon.target_window(at(9, 34, 0), delay_minutes=2)
+    assert end - start == dt.timedelta(minutes=1)
